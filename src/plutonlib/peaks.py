@@ -3,7 +3,7 @@ import numpy as np
 import matplotlib.pyplot as plt 
 
 #---SB spline calculations---#
-def get_max_peak_idx(sb,peak_idx):
+def _get_max_peak_idx(sb,peak_idx):
     """Index of the brightest peak for one jet, or None if the jet has no peaks"""
     if len(peak_idx) == 0:
         return None
@@ -32,11 +32,11 @@ def find_sb_peaks(spline_data,plot=False):
     arc_top = arc[inj_idx:]
     arc_bot = arc[:inj_idx]
 
-    prom = 0.03
+    prom = 0.05
     width = 1
     idx_top, _ = find_peaks(sb_top,prominence=prom,width=width) 
     idx_bot, _ = find_peaks(sb_bot,prominence=prom,width=width) 
-    top_max, bot_max = get_max_peak_idx(sb_top,idx_top), get_max_peak_idx(sb_bot,idx_bot)
+    top_max, bot_max = _get_max_peak_idx(sb_top,idx_top), _get_max_peak_idx(sb_bot,idx_bot)
 
     if plot:
         f, a = plt.subplots(figsize = (6,6))
@@ -56,7 +56,7 @@ def find_sb_peaks(spline_data,plot=False):
     return idx_top,idx_bot
 
 def get_sb_max_idx(spline_data):
-    """Get the index of the max sb value from the peak sb array
+    """Get the array indices for the max sb (scipy peak) values along the jet spline (top/bottom)
 
     Args:
         spline_data (dict): dict returned by `plutonlib.splines.get_jet_splines_sb()`
@@ -71,7 +71,7 @@ def get_sb_max_idx(spline_data):
     top_slice  = np.arange(len(sb_spl))[inj_idx:][idx_top] #idx of top jet scipy peaks
     bot_slice  = np.arange(len(sb_spl))[:inj_idx][idx_bot]
 
-    return get_max_peak_idx(sb_spl,top_slice), get_max_peak_idx(sb_spl,bot_slice)
+    return _get_max_peak_idx(sb_spl,top_slice), _get_max_peak_idx(sb_spl,bot_slice)
 
 def get_sb_max_vals(spline_data,vals_array):
     """Gets array values for max sb along jet spine

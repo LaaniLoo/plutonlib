@@ -161,9 +161,13 @@ def _get_sbdata_entries(sim_dict,angle_dict,obs_props,freq):
     for sdata, outputs in sim_dict.items():
         for output in outputs:
             for angle in angle_dict[sdata]: #load all the entries first
-                if not isinstance(angle,list): 
-                    raise ValueError(f"Angle ({angle}) in entry are not in nested list format e.g. [[0,0,0]]")
-                entries[(sdata, output, tuple(angle))] = sdata.load_sb_data(obs_props,output,freq)    
+                if not isinstance(angle,list):
+                    if isinstance(angle,tuple):
+                        raise TypeError(f"Angle ({angle}) is of type tuple please convert to list format")
+                    else:
+                        raise ValueError(f"Angle ({angle})" + "in entry is not in nested list format e.g. angle_dict = {sim: [[0,0,0]]}")
+                #NOTE have to replace obs_props angle with one in loop
+                entries[(sdata, output, tuple(angle))] = sdata.load_sb_data(obs_props.replace(angle=angle),output,freq)    
     return entries
 
 def _set_vlim_contours_sb(pdata,sb_entries,freq_tuple=None):
@@ -755,7 +759,7 @@ def sb_splines(sim_dict,angle_dict,obs_props,freq=None,path_params=None,fname=No
                     try:
                         spline_data = pl_splines.get_jet_splines_sb(
                             sdata=sdata,
-                            obs_props=obs_props,
+                            obs_props=obs_props.replace(angle=angle),
                             grid_output=output,
                             freq=freq,
                             path_params=path_params,
@@ -835,7 +839,7 @@ def sb_morphology(sim_dict,angle_dict,obs_props,freq=None,path_params=None,fname
                     try:
                         spline_data = pl_splines.get_jet_splines_sb(
                             sdata=sdata,
-                            obs_props=obs_props,
+                            obs_props=obs_props.replace(angle=angle),
                             grid_output=output,
                             freq=freq,
                             path_params=path_params,

@@ -19,18 +19,18 @@ from dataclasses import dataclass,field,replace
 
 @dataclass
 class PathParams:
-    sb_percentile: float = 40 #percentile cut used to 'tidy' up the sb image
+    sb_percentile: float = 55 #percentile cut used to 'tidy' up the sb image
     jet_percentile: float = 98 #percentile cut used to separate jets from lobes
     smoothing: float = 5e-3
-    length_penalty: float = 1e-5 #path finding length penalty
+    length_penalty: float = 0.01 #path finding length penalty, increase to 0.1 or 0.2 for stricter path
     exponent: float = 2 #path finding exponent, the lower this value is the more costly dim pixels are
 
     bright_exp: float = 1 #increase value to weight brightness on path score
     inj_exp: float = 1 #increase value to weight distance from injection region
 
-    block_width: float = 1
-    angle_cut: float = 35
-    trace_lobes: bool = True #trace full AGN path jets+lobes
+    block_width: float = 2
+    angle_cut: float = 30
+    trace_lobes: bool = True #trace full path jets+lobes
 
     def replace(self,**changes):
         return replace(self,**changes)
@@ -159,7 +159,7 @@ def is_single_sided_path(end1,end2,path_data):
     
 def path_build_with_endpoints(path_data,path_params):
     """
-    Build a lowest cost path for each jet, starting fdists[short_side] / dists[long_side]rom the injection region using route_through_array. 
+    Build a lowest cost path for each jet, starting dists[short_side] / dists[long_side]rom the injection region using route_through_array. 
     
     The first endpoint is selected from the path_cost map, as the furthest bright pixel away from the 
     injection region. The lowest cost path is then drawn from inj to ep1 
@@ -179,6 +179,7 @@ def path_build_with_endpoints(path_data,path_params):
     inj_z,inj_x = path_data["inj_pxl"]
     score = path_data["score"]
     bright = path_data["bright"]
+    dist_inj = path_data["dist_inj"]
 
     #---First path---#
     end1 = (pixel_z[score.argmax()], pixel_x[score.argmax()]) #furthest pixel from the injection region
@@ -188,12 +189,11 @@ def path_build_with_endpoints(path_data,path_params):
     path1 = np.array(path1)
 
     #---Separate path1 from path2 by using an angle cut---#
-    # k = min(10, len(path1) - 1)
     dz, dx = pixel_z - inj_z, pixel_x - inj_x
     v = np.array(end1) - np.array([inj_z, inj_x])          # chord injection -> end1
     cos_angle = (dz * v[0] + dx * v[1]) / (np.hypot(dz, dx) * np.hypot(*v) + 1e-9)
     separate = cos_angle < np.cos(np.radians(path_params.angle_cut))   # at least angle_cut away from end1
-    
+
     #---second path endpoints---#
     if separate.any(): #
         score2 = np.where(separate, score, -np.inf)
@@ -210,8 +210,8 @@ def path_build_with_endpoints(path_data,path_params):
 
     zz, xx = np.indices(free.shape)
     inj_radius = 0.1 * len(path1) #NOTE hardcoded free-region shared by path 1 and 2 as 10% length of p1 
-
-    near_inj = np.hypot(zz - inj_z, xx - inj_x) < inj_radius   # leave the start region open
+    r = np.hypot(zz - inj_z, xx - inj_x) # dist from inj
+    near_inj = r < inj_radius   # leave the start region open
 
     cost2 = np.where((d_to_path1 < (path_params.block_width/cell)) & ~near_inj, np.inf, path_data["path_cost"])
     cell_ok = d_to_path1[pixel_z, pixel_x] > path_params.block_width / cell   # not inside the blocked corridor
