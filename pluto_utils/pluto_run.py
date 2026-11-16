@@ -1,4 +1,4 @@
-#! /usr/bin/env python3
+#!/usr/bin/env python3
 from pathlib import Path
 import argparse
 from pdb import run
@@ -78,7 +78,7 @@ def verify_build(build_info,dirs,pluto_config,modules,ssh):
         ps.write_build_info(sim_dir=dirs["sim_dir"],pluto_config=pluto_config,modules=modules,ssh=ssh)
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("-l","--local",help="Use to run setup locally (Create dirs and run simulation on local machine)",action="store_true")
     parser.add_argument("-y", "--yml",help=f"path to simulation config YAML (default: yml next to the script, else {ps.YML_PATH})",type=Path,default=None)
     parser.add_argument("--sim-type", help="simulation key in the yml, e.g. MHD_jet",default=None)

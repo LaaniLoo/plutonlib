@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+
 print("Importing libraries...") #TODO add a verbose tag to see the import time
 
 from pathlib import Path
@@ -8,7 +10,7 @@ os.environ.setdefault("NUMBA_NUM_THREADS", "1")
 import plutonlib.simulations as ps
 # import plutonlib.analysis as pa
 import plutonlib.surface_brightness as pl_sb
-from plutonlib.pbs_job import init_script_dirs,create_run_script, submit_run_script
+from plutonlib.pbs_job import init_script_dirs,create_run_script, submit_run_script,pbs_parser
 from plutonlib.obs_properties import ObsProperties
 
 import yaml
@@ -92,28 +94,24 @@ def run_sb_calc(args):
             )
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--yml",type=str,help=f"Path to praise setup yaml defaults to {def_yml_path}",default=def_yml_path)
-    # parser.add_argument("-r","--redshift",type=float,help=f"Redshift used to calculate surface brightness, defaults to {def_redshift}",default=def_redshift)
+    parser = argparse.ArgumentParser(parents=[pbs_parser()],formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.set_defaults(job_name="sb_calc")
+    # parser.set_defaults(memory=840) #NOTE if using a full node worth of cpus for each 30gb job -> 840Gb of mem
+
+    parser.add_argument("--yml",type=str,help=f"Path to praise setup yaml",default=def_yml_path)
     parser.add_argument("-c","--cluster",help="Submits this script as a PBS job to kunanyi",action="store_true")
     parser.add_argument("-d","--no_dry_run",help="Dont pre-run a SB calculation to see memory usage and allocate workers",action="store_true")
-    parser.add_argument("--job-name", default="sb_calc")
-    parser.add_argument("--job-length", type=int, default=24)
-    parser.add_argument("--nodes", type=int, default=1)
-    parser.add_argument("--cpus", type=int, default=28)
-    parser.add_argument("--memory", type=int, default=128) #NOTE if using a full node worth of cpus for each 30gb job -> 840Gb of mem
     args = parser.parse_args()
 
     if args.cluster:
         output_dir = init_script_dirs("~",files=[Path(args.yml).expanduser()],cluster=True) #NOTE set output dir to user home
         script_cluster = output_dir / Path(__file__).name #use script file in output dir
-        yml_cluster = output_dir /Path(args.yml).name #use yml file in output dir
+        yml_cluster = output_dir / Path(args.yml).name #use yml file in output dir
 
-        cmd = ( #NOTE removes script files after job finishes 
-            f'python3 -u "{str(script_cluster)}" --yml "{str(yml_cluster)}" '
-            f'--memory {args.memory} ' #--redshift {args.redshift}
-            f'&& rm -rf "{output_dir}"'
-        )
+        py_cmd = f'python3 -u "{script_cluster}" --yml "{yml_cluster}" --memory {args.memory}'
+        if args.no_dry_run:
+            py_cmd += " --no_dry_run"
+        cmd = f'{py_cmd} && rm -rf "{output_dir}"'
 
         if args.no_dry_run:
             cmd += " --no_dry_run"

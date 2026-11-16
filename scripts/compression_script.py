@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+
 import plutonlib.compression as pcomp
 import plutonlib.read_write as pl
 import plutonlib.utils as pu

@@ -153,18 +153,24 @@ def submit_run_script(*,script_info,workdir=None):
 
     return job_id,info_str
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--cmd", required=True)
-    parser.add_argument("--job-name", required=True)
-    parser.add_argument("--job-length", type=int, required=True)
-    parser.add_argument("--nodes", type=int, required=True)
-    parser.add_argument("--cpus", type=int, default=28)
-    parser.add_argument("--memory", type=int, default=None)
-    parser.add_argument("--large_mem", default=False,action = "store_true")
+def pbs_parser():
+    """Arg parser used for pbs job arguments, use as a parent for scripts requiring pbs jobs"""
+    main_file = getattr(sys.modules["__main__"], "__file__", None)
+    default_name = Path(main_file).stem if main_file else "pbs_job"
 
-    args = parser.parse_args()
+    parser = argparse.ArgumentParser(add_help=False,formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--job-name", default=default_name,help="name of pbs job")
+    parser.add_argument("--job-length", type=int,default=24, help="length of job in hours")
+    parser.add_argument("--nodes", type=int, default=1, help="number of nodes")
+    parser.add_argument("--cpus", type=int, default=28, help="number of cpus per node")
+    parser.add_argument("--memory", type=int, default=128, help="amount of memory in GB")
 
-    script_info = create_run_script(cmd=args.cmd, job_name=args.job_name, job_length=args.job_length,
-                                     nodes=args.nodes, cpus=args.cpus, memory=args.memory)
-    job_id = submit_run_script(script_info=script_info)
+    return parser
+
+# if __name__ == "__main__": #NOTE this file should be a library import not a script
+#     parser = argparse.ArgumentParser(parents=[pbs_parser()])
+#     args = parser.parse_args()
+
+#     script_info = create_run_script(cmd=args.cmd, job_name=args.job_name, job_length=args.job_length,
+#                                      nodes=args.nodes, cpus=args.cpus, memory=args.memory)
+#     job_id = submit_run_script(script_info=script_info)

@@ -1,4 +1,4 @@
-#! usr/env/bin python3
+#!usr/bin/env python3
 
 import yaml
 import os
@@ -15,7 +15,7 @@ import plutonlib.simulations as ps
 import plutonlib.read_write as prw
 import plutonlib.splines as pl_splines
 import plutonlib.fancy_plot as fancypl
-from plutonlib.pbs_job import init_script_dirs,create_run_script, submit_run_script
+from plutonlib.pbs_job import init_script_dirs,create_run_script, submit_run_script,pbs_parser
 
 def_yml_path = "/home/laani/plutonlib/scripts/praise/praise_setup.yml" #NOTE local yml path
 
@@ -133,17 +133,17 @@ def create_hybrid_plot(args):
                     gc.collect()
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(parents=[pbs_parser],formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.set_defaults(job_name="hybrids_grid")
+    parser.set_defaults(job_length=5)
+    parser.set_defaults(nodes=1)
+    parser.set_defaults(cpus=1)
+
     parser.add_argument("--yml",type=str,help=f"Path to praise setup yaml defaults to %(default)s",default=def_yml_path)
     parser.add_argument("--chunk-size",type=int,help=f"Number of plots per file defaults to %(default)s",default = 80)
     # parser.add_argument("-r","--redshift",type=float,help=f"Redshift used to calculate surface brightness, defaults to {def_redshift}",default=def_redshift)
     parser.add_argument("-d","--wdir",type=str,help=f"Path to working dir (save location for h5 file), defaults to %(default)s",default="./")
     parser.add_argument("-c","--cluster",help="Submits this script as a PBS job to kunanyi",action="store_true")
-    parser.add_argument("--job-name", default="hybrids_grid")
-    parser.add_argument("--job-length", type=int, default=5)
-    parser.add_argument("--nodes", type=int, default=1)
-    parser.add_argument("--cpus", type=int, default=1)
-    parser.add_argument("--memory", type=int, default=128)
     args = parser.parse_args()
 
     if args.cluster:
