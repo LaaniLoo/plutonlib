@@ -1,4 +1,56 @@
 # Changelog
+## [0.17.2] - 2026-11-16
+#### **morphology**
+* ***fix:*** renamed some functions, moved peak finding to `peaks.py` (`morphology.py`)
+* ***feat:*** updated `JetMorphology` data class (`morphology.py`)
+   * updated `JetMorphology` data class, now automatically assigns e.g. `classifcation`,`fr_idx` etc, can be built from splines using the method `.from_spline_data(spline_data)`
+* ***fix:*** removed `calc_morphology_params` and updated `save_morphology_csv` (`morphology.py`)
+
+---
+#### **package structure**
+* ***added:*** moved all peak finding functions from `morphology.py` to `peaks.py` (`peaks.py`)
+
+---
+#### **plotting**
+* ***fix:*** renamed surface brightness plotters from 'surf_brightness' prefix to 'sb' (`fancy_plot.py`)
+* ***docs:*** updated all fancy plot plotter docs (`fancy_plot.py`)
+
+---
+#### **splines**
+* ***fix:*** `get_jet_splines_sb()` now returns both lobe and jet length (`splines.py`)
+   * keys are now `lobe_length`,`jet_length` and `splines` not jet splines.
+
+**`splines.py`**
+* `path_params` now has a `trace_lobes` bool arg, change to `False` to just trace the jets, percentile cut is determined by `jet_percentile`
+
+---
+#### **read-write**
+* ***fix:*** renamed particles.hdf5 to particles.h5 (`read_write.py`)
+   * follows PLUTO file naming convention
+
+---
+#### **docs**
+* ***fix:*** updated readme to show `sbdata.hdf5` file structure (`README.md`)
+
+---
+#### **surface brightness/observations**
+* ***feat:*** added `obs_properties.py` for `ObsProperties` data class, cleaned up relevant function args (`obs_properties.py`)
+   * Data class used to store observational properties for PRAiSE  e.g. redsfhit, frequencies, angle etc -> `ObsProperties(freqs=[0.15,1.4],redshift=0.05,angle=[0,0,0])`
+
+**`obs_properties.py`**
+* Function args for `redshift`,`angle`,`freq` are replaced with `obs_props`
+* Singular freq values are now set to `freq=None` defaulting to `ObsProperties.freqs[0]` if not set
+* Has properties for `pixel_size_kpc`, `beam_size_kpc`, `rot_matrix` etc
+
+---
+#### **scripts**
+* ***fix:*** created shared pbs script args (`pbs_job.py`)
+   * pbs job args for `praise_hdf5.py` and `hybrids_grid.py` are now inherited from `pbs_job.pbs_parser()`
+* ***added:*** added basic script to submit a file to pbs queue (`pbs_submit_file.py`)
+   * inherits args from `pbs_job.py`, use `--file-path` arg to point to file
+
+---
+
 ## [0.17.1] - 2026-11-04
 #### **morphology**
 * ***feat:*** added function to get spline segment from injection to peak (`morphology.py`)
