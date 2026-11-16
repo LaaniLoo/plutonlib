@@ -13,11 +13,13 @@ from dataclasses import dataclass,field,replace
 import pandas as pd
 from pathlib import Path
 
+from multiprocessing import Pool
+from functools import partial
 
 @dataclass
 class JetMorphology():
     """Dataclass to automatically assign jet-morphology params/info from key attributes e.g. jet/lobe lengths"""
-    theta_lobe: u.Quantity = 0 * u.deg
+    bending_angle: u.Quantity = 0 * u.deg
     l_lobes: list[u.Quantity] = field(default_factory=lambda: [0*u.kpc, 0*u.kpc])
     l_jets: list[u.Quantity] = field(default_factory=lambda: [0*u.kpc, 0*u.kpc])
     dist_to_brights: list[u.Quantity] = field(default_factory=lambda: [0*u.kpc, 0*u.kpc])
@@ -47,7 +49,7 @@ class JetMorphology():
     @property
     def classification(self):
         """Morphological classification for lobes e.g. 'WAT+FR1'"""
-        return pl_morph.classify_morphology(self.l_jets.value,self.fr_idx,self.theta_lobe.value)
+        return pl_morph.classify_morphology(self.l_lobes.value,self.fr_idx,self.bending_angle.value)
 
     @classmethod
     def from_spline_data(cls,spline_data):
@@ -55,12 +57,16 @@ class JetMorphology():
         top,bot = spline_data["splines_top"],spline_data["splines_bot"]
         top_to_peak, bot_to_peak = pl_peaks.get_peak_spline_seg(spline_data)
         inj_xz = spline_data["inj_xz"]
-        vtop, vbot = top[len(top)//2], bot[len(bot)//2] #jet vectors are at midpoints
-        theta_lobe = pl_morph.calc_bending_angle(vtop,vbot,inj_xz)
+
+        traced_lobes = not np.isnan(spline_data["lobe_length"]).any()
+        pick = (lambda s: s[len(s)//2]) if traced_lobes else (lambda s: s[-1]) #if lobe use lobe midpoint if jet use endpoint
+        vtop, vbot = pick(top), pick(bot)
+
+        bending_angle = pl_morph.calc_bending_angle(vtop,vbot,inj_xz)
         d_inj_peak = np.array([pl_analysis.calc_path_length(seg) for seg in [top_to_peak, bot_to_peak]])
 
         return cls(
-            theta_lobe=theta_lobe.round(3),
+            bending_angle=bending_angle.round(3),
             l_lobes= spline_data["lobe_length"].round(3),
             l_jets=spline_data["jet_length"].round(3), #NOTE need jet data somehow
             dist_to_brights=d_inj_peak.round(3),
@@ -87,13 +93,27 @@ class JetMorphology():
 
         return cls.from_spline_data(spline_data)
 
+    def to_dict(self):
+        """Flat row of morphology params for CSV"""
+        return {
+            "morphology": self.classification,
+            "bending_angle": float(self.bending_angle.value),
+            "l_lobe": tuple(self.l_lobes.value.tolist()),
+            "l_jet": tuple(self.l_jets.value.tolist()),
+            "dist_to_brights": tuple(self.dist_to_brights.value.tolist()),
+            "lobe_lobe_ratio": self.lobe_ratio,
+            "lobe_jet_ratio": tuple(np.atleast_1d(self.jet_lobe_ratio).tolist()),
+            "fr_idx": tuple(np.round(self.fr_idx, 3).tolist()),
+        }
+
     def __post_init__(self):
         #run the assign unit method from SimInfoSetup to properly assign and convert units
         for name in ["l_lobes", "l_jets", "dist_to_brights"]:
             setattr(self, name, SimInfoSetup.assign_unit(getattr(self, name), u.kpc))
         # self.inj_xz = [SimInfoSetup.assign_unit(x, u.kpc) for x in self.inj_xz]
-        for name in ["theta_lobe"]: #"theta_jet",
+        for name in ["bending_angle"]: #"theta_jet",
             setattr(self, name, SimInfoSetup.assign_unit(getattr(self, name), u.deg))
+
 
 #--Equations---#
 def calc_fr_idx(x_bright,x_length):
@@ -159,10 +179,16 @@ def calc_bending_angle(v1,v2,origin):
     Returns:
         float: bending angle at v1,v2 WRT origin
     """
-    v1 = v1 - origin
-    v2 = v2 - origin
-    cos =(v1 @ v2)/(np.hypot(*v1) * np.hypot(*v2)) #dot product rule
-    angle = np.degrees(np.arccos(np.clip(cos,-1,1))) #clip the cos value for edge cases
+
+    v1 = np.array(v1) - np.array(origin)
+    v2 = np.array(v2) - np.array(origin)
+
+    n1, n2 = np.hypot(*v1), np.hypot(*v2)
+    if n1 == 0 or n2 == 0:
+        return np.float64(np.nan)
+
+    cos = (v1 @ v2) / (n1 * n2)
+    angle = np.degrees(np.arccos(np.clip(cos, -1, 1)))
     return angle
 
 def classify_morphology(lobe_lengths,fr_idxs,bending_angle):
@@ -230,100 +256,62 @@ def classify_morphology_splines(spline_data):
     
     return classify_morphology(lobe_lengths,fr_idxs,angle)
 
-def calc_morphology_params(sdata,grid_output,freq,redshift,angle,path_params=None,lobe_cut=50,jet_cut=98):
-    path_params = pl_splines.PathParams() or path_params
-    lobe_params = replace(path_params,sb_percentile=lobe_cut)
-    jet_params = replace(path_params,sb_percentile=jet_cut)
+def save_morphology_csv(sdata, obs_props, grid_output, angles, freq=None,path_params=None, wdir=None):
 
-    spline_args = {"sdata":sdata,"grid_output":grid_output,"freq":freq,"redshift":redshift,"angle":angle}
-    params_dict = {"lobe":lobe_params,"jet":jet_params}
-    spline_data = {}
-    for name,params in params_dict.items():
+    wdir = Path.cwd() if wdir is None else Path(wdir).expanduser()
+    file_path = wdir / f"morphology_{grid_output}myr.csv" 
+    rows = []
+    step = max(1, len(angles) // 20)  # ~10% of the list, at least 1
+    for i, angle in enumerate(angles,start=1):
+        row = {"angle": tuple(angle), "failed": False}
         try:
-            spline_data[name] = pl_splines.get_jet_splines_sb(**spline_args,path_params=params)
+            morph = JetMorphology.from_obs_properties(
+                sdata, obs_props.replace(angle=list(angle)),
+                grid_output, freq, path_params)
+            row.update(morph.to_dict())
         except ValueError as e:
             if "no minimum-cost path" not in str(e):
                 raise
-            print(f"Failed to fetch {name} spline data for: {angle}")
+            print(f"Failed to trace path for angle: {angle}")
+            row["failed"] = True
+        rows.append(row)
 
-    failed = {name: name not in spline_data for name in params_dict}
+        if i % step == 0 or i == len(angles):
+            print(f"Percentage of angles loaded: {100 * i / len(angles):.0f}%")
 
-    sides, inj_xz = {}, {}
-    vtop,vbot = {},{}
-    for name, data in spline_data.items():
-        top,bot = data["splines_top"],data["splines_bot"]
-        sides[name] = (top,bot)
-        vtop[name] = top[len(top) // 2] if name == "lobe" else top[-1] #jet top vector at midpoint of lobe and at jet
-        vbot[name] = bot[len(bot) // 2] if name == "lobe" else bot[-1] #jet bot ""
-        inj_xz[name] = data["inj_xz"]
+    df = pd.DataFrame(rows)
+    df.to_csv(Path(file_path).expanduser(), index=False)
+    return df
 
-    param_names = ["jet_morphology","lobe_morphology","theta_jet", "theta_lobe_mid", "l_lobe", "l_jet",
-                   "d_inj_peak", "lobe_lobe_ratio", "lobe_jet_ratio", "fr_idx"]
-    morph_params = {
-        "angle": tuple(angle), "failed_lobe": failed['lobe'],
-        "failed_jet": failed['jet'], **dict.fromkeys(param_names,np.nan)} #default = nan
+def _morph_row(sdata, obs_props, grid_output, angle, freq, path_params):
+    row = {"angle": tuple(angle), "failed": False}
+    try:
+        morph = JetMorphology.from_obs_properties(
+            sdata, obs_props.replace(angle=list(angle)),
+            grid_output, freq, path_params)
+        row.update(morph.to_dict())
+    except ValueError as e:
+        if "no minimum-cost path" not in str(e):
+            raise
+        row["failed"] = True
+    return row
 
-    if not failed["lobe"]:
-        lobe_spline_data = spline_data["lobe"]
+def save_morphology_csv_parallel(sdata, obs_props, grid_output, angles, freq=None,path_params=None, wdir=None):
 
-        #---data---#
-        top_seg, bot_seg = pl_peaks.get_peak_spline_seg(lobe_spline_data)
-        fr_info_top, fr_info_bot = calc_fr_idx_spl(lobe_spline_data)
+    wdir = Path.cwd() if wdir is None else Path(wdir).expanduser()
+    file_path = wdir / f"morphology_{grid_output}myr.csv" 
+    worker = partial(_morph_row, sdata, obs_props, grid_output, freq=freq, path_params=path_params)
+    step = max(1, len(angles) // 20)  # ~10% of the list, at least 1
+    with Pool(processes=2) as pool:
+        rows = []
+        for i, row in enumerate(pool.imap_unordered(worker, angles), start=1):
+            rows.append(row)
+            if i % step == 0 or i == len(angles):
+                print(f"Percentage of angles loaded: {100 * i / len(angles):.0f}%", flush=True)
 
-        #---params---#
-        lobe_theta_mid = float(calc_bending_angle(vtop["lobe"], vbot["lobe"], inj_xz["lobe"]).round(3))
-        lobe_lengths = tuple(lobe_spline_data["lobe_length"].round(3).tolist())
-        d_inj_peak = tuple(np.array([pl_analysis.calc_path_length(seg) for seg in [top_seg, bot_seg]]).round(3).tolist())
+    order = {tuple(a): k for k, a in enumerate(angles)}
+    rows.sort(key=lambda r: order[r["angle"]])
 
-        if 0 in lobe_lengths: #one of the lobes has 0 length
-            ll_ratio = np.nan
-        else:
-            ll_ratio = np.array(lobe_lengths[0] / lobe_lengths[1]).round(3).tolist() #lobe-lobe ratio
-
-        # fr_labels = tuple([
-        #     f"{info[1]} ({info[0]:.2f})" if info[0] is not None else "Single-sided"
-        #     for info in (fr_info_top, fr_info_bot)])
-        fr_labels = tuple(np.array([fr_info_top,fr_info_bot]).round(3))
-        lobe_morph = classify_morphology(lobe_lengths,np.array([i[0] for i in fr_labels]),lobe_theta_mid)
-        morph_params.update({
-            "lobe_morphology": lobe_morph,
-            "theta_lobe_mid": lobe_theta_mid,
-            "l_lobe": lobe_lengths,
-            "d_inj_peak": d_inj_peak,
-            "lobe_lobe_ratio": ll_ratio,
-            "fr_idx": fr_labels,
-        })
-
-    if not failed["jet"]:
-        jet_spline_data = spline_data["jet"]
-        theta_jet = float(calc_bending_angle(vtop["jet"], vbot["jet"], inj_xz["jet"]).round(3))
-        jet_lengths = tuple(jet_spline_data["jet_length"].round(3).tolist())
-
-        morph_params.update({"theta_jet": theta_jet, "l_jet": jet_lengths})
-
-    if not any(failed.values()):
-        if 0 in (*lobe_lengths,*jet_lengths): #one of the jets or lobes have 0 length
-            lj_ratios = np.nan
-        else:
-            lj_ratios = tuple(np.array([l / j for l, j in zip(lobe_lengths, jet_lengths)]).round(3).tolist())
-        
-        jet_morph = classify_morphology(jet_lengths,np.array([i[0] for i in fr_labels]),theta_jet)
-
-        morph_params["jet_morphology"] = jet_morph
-        morph_params["lobe_jet_ratio"] = lj_ratios
-
-    return morph_params
-
-def save_morphology_csv(sdata,grid_output,freq,redshift,angles,path_params=None,file_path="~/morphology.csv"):
-    path_params = pl_splines.PathParams() or path_params
-
-    morph_params = []
-    for angle in angles:
-        morph_params.append(calc_morphology_params(sdata,grid_output,freq,redshift,angle,path_params))
-
-    csv_file = Path(file_path).expanduser()
-
-    df = pd.DataFrame(morph_params)
-    df.to_csv(csv_file,index=False)
-    
+    df = pd.DataFrame(rows)
+    df.to_csv(Path(file_path).expanduser(), index=False)
     return df
