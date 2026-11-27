@@ -1,10 +1,9 @@
-
-
 import plutonlib.analysis as pa
 import plutonlib.plot_data as pp
 import plutonlib.splines as pl_splines
 import plutonlib.morphology as pl_morph
 import plutonlib.peaks as pl_peaks
+import plutonlib.obs_properties as pl_obs
 
 import matplotlib.pyplot as plt
 import scienceplots
@@ -31,7 +30,7 @@ def _get_fontsize(fig_size, ttype=None):
         return 3 * fig_size
     else:
         return 3 * fig_size
-    
+
 def _get_ticksize(fig_size):
     return 0.8*fig_size
 
@@ -97,6 +96,14 @@ def _ticks_labels_limits(sdata, pdata, is_1D=False):
     _apply_limits(pdata)
     _label_sim(sdata, pdata, is_1D=is_1D)
 
+def _get_cmap(pdata,**kwargs):
+    """Gets the matplotlib colourmap either from using the variable name `pdata.var_name` 
+    (see `plot_data.cmap_dict`) or using `cmap` kwarg"""
+
+    if "cmap" in kwargs and kwargs.get('cmap') is not None:
+        pdata.cmap = kwargs.get('cmap')
+    return pdata.get_colourmap(var_name = pdata.var_name) 
+
 def _get_cbar_label(sdata,pdata,**kwargs):
     """Builds colourbar label text from pdata.var_name. Shared by _colourbar and animation_fluid."""
     if pdata.var_name == 'sb':
@@ -153,7 +160,7 @@ def _plot_style(fig_size):
         plt.rcParams.update({'font.size': _get_fontsize(fig_size, "subplots"), 'text.usetex': False})
         yield
 
-#---SB specific helpers---#
+# ---SB specific helpers---#
 def _get_sbdata_entries(sim_dict,angle_dict,obs_props,freq):
     """Groups output, angle, freq and redshift data per simulation, 
     returns a dict keyed by a tuple -> (sim, output, tuple(angle))"""
@@ -174,11 +181,20 @@ def _set_vlim_contours_sb(pdata,sb_entries,freq_tuple=None):
     """Gets the vmin, vmax for surface brightness data based on Vmin = Vmax - 2, where Vmax is 99th percentile of sb data"""
     if pdata.var_name == 'sb':
         if pdata.vmax is None:
-            pdata.vmax = float(max(np.log10(np.nanpercentile(e["sb"], 99)) for e in sb_entries.values())) 
+            pdata.vmax = float(max(np.nanpercentile(e["log_sb"], 99) for e in sb_entries.values()))
         if pdata.vmin is None:
-            pdata.vmin = pdata.vmax - 2
-
-        pdata.contours = np.linspace(pdata.vmin,pdata.vmax,4) #since vlim are log-spaced, linspace == log spacing?
+            #if using radio telescope-like parameters with a rms and detection limit
+            first = next(iter(sb_entries.values()))
+            rms = first.get("rms")                      # None when noise is off
+            if rms is not None:
+                pdata.vmax = pdata.vmax + 0.5 #NOTE greyscale plots need to be bumped up a bit?
+                pdata.vmin = float(np.log10(first["detection_lim"]))
+                pdata.vmin = min(pdata.vmin, pdata.vmax - 0.5) 
+                pdata.contours = np.log10(pl_obs.contour_levels(rms=rms, vmax=10**pdata.vmax, base_sigma=3, factor=2)) #radio obs style contours
+            else:
+                pdata.vmin = pdata.vmax - 2 # no noise 2 = dex
+                pdata.contours = np.linspace(pdata.vmin, pdata.vmax, 4)  #equaly spaced contours
+    
     elif pdata.var_name == "alpha":
         if freq_tuple is None:
             raise ValueError("Frequency tuple is set to none, please set to tuple of freqs to key into alpha array e.g. (0.15,0.25)")
@@ -189,7 +205,7 @@ def _set_vlim_contours_sb(pdata,sb_entries,freq_tuple=None):
     else:
         raise ValueError(f"PlotData.var_name is set to {pdata.var_name}, please set to 'sb' or 'alpha'")
 
-#---plotters for pcmesh,scatter etc---#
+# ---plotters for pcmesh,scatter etc---#
 def _im_2d_fluid(sdata,pdata,**kwargs):
     ax = pdata.axes[pdata.plot_idx]
     pdata.value = kwargs.get('value') if 'value' in kwargs else 0
@@ -210,30 +226,39 @@ def _im_2d_fluid(sdata,pdata,**kwargs):
 
     X = fluid_data[pdata.coord_choice[0]]
     Y = fluid_data[pdata.coord_choice[1]]
-    pdata.im = ax.pcolormesh(X,Y,vars_data,cmap=pdata.get_colourmap(var_name = pdata.var_name),vmin=pdata.vmin,vmax=pdata.vmax)
+    pdata.im = ax.pcolormesh(
+        X,
+        Y,
+        vars_data,
+        cmap=_get_cmap(pdata, **kwargs),
+        vmin=pdata.vmin,
+        vmax=pdata.vmax,
+    )
 
-def _im_2d_sb(entry,angle,pdata,freqs=None,**kwargs):
+
+def _im_2d_sb(entry, angle, pdata, freqs=None,contour_colour="white",annotate=True,**kwargs):
     ax = pdata.axes[pdata.plot_idx]
 
     if pdata.var_name == 'sb':
         pdata.im = ax.pcolormesh(
-            entry["grid_x"], entry["grid_y"],
+            entry["grid_x"],
+            entry["grid_y"],
             entry["log_sb"],
-            vmin=pdata.vmin, vmax=pdata.vmax,
-            cmap="viridis",          # TODO: match cmap
+            vmin=pdata.vmin,
+            vmax=pdata.vmax,
+            cmap=_get_cmap(pdata, **kwargs),
         )
 
-        # pdata.contours = np.linspace(pdata.vmin,pdata.vmax,4) #NOTE should be set in _set_vlim_contours_sb
         if len(pdata.contours) == 0:
             print("pdata.contours has len = 0, check that _set_vlim_contours_sb is being called")
 
-        # contours = entry["contour_levels"]                    
+        # contours = entry["contour_levels"]
         # print(f"Contours: {contours}")
         ax.contour(
             entry["grid_mx"], entry["grid_my"],
             entry["log_sb"],
             levels=pdata.contours, #or entry["contour_levels"]
-            colors='white',
+            colors=contour_colour,
         )
 
     if pdata.var_name == 'alpha':
@@ -242,23 +267,26 @@ def _im_2d_sb(entry,angle,pdata,freqs=None,**kwargs):
 
         if tuple(freqs) not in entry["alpha"].keys():
             raise ValueError(f"Frequency pair {tuple(freqs)} is not in sbdata alpha pairs.\nAvailable pairs are: {list(entry['alpha'].keys())}")
-        
+
         pdata.im = ax.pcolormesh(
             entry["grid_x"], entry["grid_y"],
             entry["alpha"][tuple(freqs)],
             vmin=pdata.vmin, vmax=pdata.vmax,
-            cmap="turbo",
+            cmap=_get_cmap(pdata,**kwargs),
         )
-    ax.annotate(
-        f"x={angle[0]}° y={angle[1]}° z={angle[2]}°",
-        xy=(0.032, 0.98),
-        xycoords=ax.transAxes,
-        xytext=(0, 0),          # fixed offset from top
-        textcoords="offset points",
-        ha="left",
-        va="top",
-        fontsize=_get_fontsize(pdata.fig_size, "text"),
-    )
+
+    if annotate:
+        ax.annotate(
+            f"x={angle[0]}° y={angle[1]}° z={angle[2]}°",
+            xy=(0.032, 0.98),
+            xycoords=ax.transAxes,
+            xytext=(0, 0),          # fixed offset from top
+            textcoords="offset points",
+            ha="left",
+            va="top",
+            fontsize=_get_fontsize(pdata.fig_size, "text"),
+        )
+
 
 def _im_scatter_particles(sdata,pdata,tr_cut=None,**kwargs):    
     plane_map = {"xy": ["x1","x2"], "xz": ["x1","x3"], "yz": ["x2","x3"]}
@@ -280,7 +308,7 @@ def _im_scatter_particles(sdata,pdata,tr_cut=None,**kwargs):
 
     X = particle_data[coord_choice[0]]
     Y = particle_data[coord_choice[1]]
-    pdata.im = ax.scatter(X,Y,c=vars_data,s=2.5,cmap = pdata.get_colourmap(var_name = pdata.var_name))
+    pdata.im = ax.scatter(X,Y,c=vars_data,s=2.5,cmap =_get_cmap(pdata,**kwargs))
 
 def _scatter_splines_1D(spline_data,sdata,pdata,tick_axis,query_points=None,use_sb =False):
     if use_sb:
@@ -351,7 +379,7 @@ def _overlay_splines_2D(spline_data,pdata,labels = [f"Top jet",f"Bottom jet"],se
         splines = spline_data["splines"]
         ax.plot(splines[:,0],splines[:,1],"k--",linewidth = 1.5, label = labels[0])
 
-#---Labels/other---#
+# ---Labels/other---#
 def _labels_2D(sdata,pdata):
     """Labels for 2D pcolormesh plots where axis are coordinates and not variables
     labels are automatically set by pdata.coord_choice"""
@@ -470,9 +498,9 @@ def _save(fname):
     if fname is not None:
         plt.savefig(f"./{fname}.pdf", bbox_inches='tight', dpi=300)
 
-#-----------------------------------------END-HELPERS-----------------------------------------------#
+# -----------------------------------------END-HELPERS-----------------------------------------------#
 
-#---Subplot setup---#
+# ---Subplot setup---#
 def setup_subplots(sim_dict,cbar=True,use_grid_limits=True,subplot_aspect=None,**kwargs):
     """Sets up correct number of subplots where n_plots = n_outputs by default each sim in sim_dict gets
     its own row, can be chaged with row_len kwarg
@@ -540,7 +568,7 @@ def setup_subplots(sim_dict,cbar=True,use_grid_limits=True,subplot_aspect=None,*
 
         return pdata
 
-#---2D plotting functions---#
+# ---2D plotting functions---#
 def fluid(sim_dict,var,fname=None,query_points=None,**kwargs):
     """Plots simulation fluid variables e.g. rho or prs 
 
@@ -562,7 +590,7 @@ def fluid(sim_dict,var,fname=None,query_points=None,**kwargs):
                 pdata.var_name = var
                 pdata.output = output
 
-                _im_2d_fluid(sdata,pdata)
+                _im_2d_fluid(sdata,pdata,**kwargs)
                 _query_points_2D(sdata=sdata,pdata=pdata,query_points=query_points)
                 _ticks_labels_limits(sdata,pdata)
                 pdata.plot_idx += 1
@@ -578,7 +606,7 @@ def fluid(sim_dict,var,fname=None,query_points=None,**kwargs):
         plt.close(pdata.fig) 
     return pdata
 
-def jet_splines(sim_dict, var,tr_stop=0.2,fname=None,query_points=None,**kwargs):
+def jet_splines(sim_dict,var,tr_stop=0.2,fname=None,query_points=None,**kwargs):
     """Plots simulation particle varaible with tracer splines fitted 
 
     Args:
@@ -691,7 +719,7 @@ def sb(sim_dict,angle_dict,obs_props,freq=None,fname=None,query_points=None,**kw
                     entry = entries[(sdata, output, tuple(angle))]
                     pdata.output    = output
 
-                    _im_2d_sb(entry=entry,angle=angle,pdata=pdata)
+                    _im_2d_sb(entry=entry,angle=angle,pdata=pdata,**kwargs)
                     
                     if query_points is not None:
                         query_points_rotated = _rotate_query_points(sdata=sdata,query_points=query_points,rot_mat=entry['rot_mat'])
@@ -725,7 +753,7 @@ def sb_splines(sim_dict,angle_dict,obs_props,freq=None,path_params=None,fname=No
     Returns:
         PlotData: PlotData object, use PlotData.fig or PlotData.show() to display fig
     """
-    
+
     path_params = path_params or pl_splines.PathParams()
     freq = obs_props.freqs[0].value if freq is None else freq
 
@@ -755,7 +783,7 @@ def sb_splines(sim_dict,angle_dict,obs_props,freq=None,path_params=None,fname=No
                     entry = entries[(sdata, output, tuple(angle))]
                     pdata.output    = output
 
-                    _im_2d_sb(entry=entry,angle=angle,pdata=pdata)
+                    _im_2d_sb(entry=entry, angle=angle, pdata=pdata, **kwargs)
                     try:
                         spline_data = pl_splines.get_jet_splines_sb(
                             sdata=sdata,
@@ -777,15 +805,15 @@ def sb_splines(sim_dict,angle_dict,obs_props,freq=None,path_params=None,fname=No
                         _query_points_2D(sdata=sdata,pdata=pdata,query_points=query_points_rotated,label_all_axes=label_all_axes)
                     _ticks_labels_limits(sdata,pdata)
                     pdata.plot_idx += 1
- 
+
             _labels_2D(sdata,pdata)
             _colourbar(sdata,pdata,freqs = [freq], **kwargs)        # separate from _colourbar — label differs
             _hide_unused_tiles(pdata, len(outputs) * len(angle_dict[sdata]))
- 
+
         _rotate_row(pdata)
         _vlim_rasterise(pdata,**kwargs)
         _save(fname)
- 
+
         plt.close(pdata.fig) 
     return pdata
 
@@ -805,7 +833,7 @@ def sb_morphology(sim_dict,angle_dict,obs_props,freq=None,path_params=None,fname
     Returns:
         PlotData: PlotData object, use PlotData.fig or PlotData.show() to display fig
     """
-    
+
     path_params = path_params or pl_splines.PathParams()
     freq = obs_props.freqs[0].value if freq is None else freq
 
@@ -835,7 +863,7 @@ def sb_morphology(sim_dict,angle_dict,obs_props,freq=None,path_params=None,fname
                     entry = entries[(sdata, output, tuple(angle))]
                     pdata.output    = output
 
-                    _im_2d_sb(entry=entry,angle=angle,pdata=pdata)
+                    _im_2d_sb(entry=entry, angle=angle, pdata=pdata, **kwargs)
                     try:
                         spline_data = pl_splines.get_jet_splines_sb(
                             sdata=sdata,
@@ -863,15 +891,15 @@ def sb_morphology(sim_dict,angle_dict,obs_props,freq=None,path_params=None,fname
                         _query_points_2D(sdata=sdata,pdata=pdata,query_points=query_points_rotated,label_all_axes=label_all_axes)
                     _ticks_labels_limits(sdata,pdata)
                     pdata.plot_idx += 1
- 
+
             _labels_2D(sdata,pdata)
             _colourbar(sdata,pdata,freqs = [freq], **kwargs)        # separate from _colourbar — label differs
             _hide_unused_tiles(pdata, len(outputs) * len(angle_dict[sdata]))
- 
+
         _rotate_row(pdata)
         _vlim_rasterise(pdata,**kwargs)
         _save(fname)
- 
+
         plt.close(pdata.fig) 
     return pdata
 
@@ -913,7 +941,7 @@ def spectral_idx(sim_dict,angle_dict,obs_props,fname=None,query_points=None,**kw
                     entry = entries[(sdata, output, tuple(angle))]
                     pdata.output = output
 
-                    _im_2d_sb(entry=entry,angle=angle,pdata=pdata,freqs=freqs)
+                    _im_2d_sb(entry=entry,angle=angle,pdata=pdata,freqs=freqs,**kwargs)
 
                     if query_points is not None:
                         query_points_rotated = _rotate_query_points(sdata=sdata,query_points=query_points,rot_mat=entry['rot_mat'])
@@ -932,7 +960,7 @@ def spectral_idx(sim_dict,angle_dict,obs_props,fname=None,query_points=None,**kw
         plt.close(pdata.fig) 
     return pdata
 
-#---1D plotting functions---#
+# ---1D plotting functions---#
 def fluid_1D_tr_spl(sdata,var,grid_output,tick_axis='x',tr_stop=0.2,fname=None,query_points=None,**kwargs):
     """Uses tracer splines to plot a 1D profile of a fluid variable along the jet
 
@@ -1030,7 +1058,7 @@ def sb_1D(sdata,grid_output,obs_props,freq=None,path_params=None,tick_axis='x',f
         plt.close(pdata.fig) 
         return pdata
 
-#---Animations---#
+# ---Animations---#
 def animation_fluid(sdata, var_name, load_outputs=None, fps=20, **kwargs):
     """WIP ploter to generate a gif of fluid variables given a list of grid outputs
 
@@ -1069,7 +1097,7 @@ def animation_fluid(sdata, var_name, load_outputs=None, fps=20, **kwargs):
     pdata.im = None
     pdata.output = load_outputs[0]
 
-    _im_2d_fluid(sdata, pdata)           
+    _im_2d_fluid(sdata, pdata, **kwargs)
     _ticks_labels_limits(sdata, pdata)   
     _labels_2D(sdata, pdata)
     _colourbar(sdata, pdata, **kwargs)   
@@ -1081,7 +1109,7 @@ def animation_fluid(sdata, var_name, load_outputs=None, fps=20, **kwargs):
             if pdata.im is not None:
                 pdata.im.remove()
             pdata.output = load_outputs[n]
-            _im_2d_fluid(sdata, pdata)
+            _im_2d_fluid(sdata, pdata, **kwargs)
             time_text.set_text(sdata.get_metadata(pdata.output).time_str)
             print(f"({var_name}): {(time.time() - start):.2f}s - frame {n} done")
         except (OSError, KeyError, FileNotFoundError) as e:
