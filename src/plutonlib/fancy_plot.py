@@ -287,7 +287,6 @@ def _im_2d_sb(entry, angle, pdata, freqs=None,contour_colour="white",annotate=Tr
             fontsize=_get_fontsize(pdata.fig_size, "text"),
         )
 
-
 def _im_scatter_particles(sdata,pdata,tr_cut=None,**kwargs):    
     plane_map = {"xy": ["x1","x2"], "xz": ["x1","x3"], "yz": ["x2","x3"]}
     # var_map = {"tr1":"tracer","rho":"density","prs":"pressure"}

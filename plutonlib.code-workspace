@@ -2,6 +2,12 @@
 	"folders": [
 		{
 			"path": "."
+		},
+		{
+			"path": "../Main/phd_s9q_2026_local/code"
+		},
+		{
+			"path": "../plutokore"
 		}
 	]
 }

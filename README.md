@@ -61,7 +61,7 @@ pip install -e .
   * Handles unit definitions and conversions between code/user units for each variable
   * Provides coordinate system mappings for different array types (node/cell coords)
 
-* **`fancy_plot`**
+* **`fancy_plot`** **NEEDS TO BE UPDATED TO OBS PROPS METHOD**
 	* Produce 'paper-ready' style plots with proper formatting and labels
 	* Plots are grouped by simulation, use `.fig` attribute to show plot
 	* file saving defaults to a rasterised pdf (`fname='name'` saves to `sim.save_dir` e.g. `$SAVE_DIR/name.pdf`)
@@ -198,34 +198,34 @@ tr1 = 1
 
 # New simulation data
 * **Surface brightness data as hdf5 (`plutonlib.surface_brightness.save_sb_hdf5`)**
-	* Saves to simulation run directory as `sbdata.h5` each SB array is per redshift, grid output and angle with a shared grid entry
+   * Saves to simulation run directory as `sbdata.h5`. Each SB array is **unconvolved**, stored per grid output and angle, with freq and redshift as array axes. The grid and metadata are shared by every array in the file.
+   * The pixel size is fixed when the file is created (`ObsProperties.pixel_size_kpc`, set by `target_resolution` at `min(redshifts)`), so every array in one file shares one grid
+   * Convolution, unit rescaling, `log_sb` and `alpha` are computed when loading (`plutonlib.read_write.load_sb_hdf5`), not saved
+
 ```bash
 ~/pluto-master/Simulations/jet/Q36_v01_a25/sbdata.h5
 ├── @run_name = "Q36_v01_a25"                  # only attr at file root
-└── 0.05                                       # redshift group
-    ├── @redshift = 0.05
-    ├── @freqs = [0.15, 1.4, 5]                # sorted union of all freqs calculated so far
-    ├── metadata                               # one per redshift group
-    │   ├── @delta_r = 0.3
-    │   ├── @omega_beam = 10.197810319111186
-    │   ├── @plane = "xz"
-    │   ├── @ray_depth_max = 200
-    │   ├── @ray_depth_min = -200
-    │   └── gaussian_kernel (11, 11) float64
-    ├── grid                                   # one per plane, shared by all outputs/angles
-    │   └── xz
-    │       ├── grid_mx (310,) float64
-    │       ├── grid_my (477,) float64
-    │       ├── grid_x (311,) float64
-    │       └── grid_y (478,) float64
-    └── 50                                     # PLUTO grid output (timestep)
-        └── [0, 0, 0]                          # angle set, stored as a string
-            ├── @freqs = [0.15, 1.4, 5]        # freqs used for this specific calculation
-            ├── alpha (1, 477, 310) float64    # (n_pairs, ny, nx), only if >= 2 freqs
-            ├── contour_levels (3, 3) float64  # (n_freqs, 3)
-            ├── log_sb (3, 477, 310) float64   # (n_freqs, ny, nx)
-            ├── rot_mat (3, 3) float64
-            └── sb (310, 477, 3) float64       # (nx, ny, n_freqs)
+├── metadata                                   # shared by every array in the file, set once
+│   ├── @pixel_size_kpc = 1.2                  # saved grid spacing
+│   ├── @target_resolution_arcsec = 6.0        # beam FWHM the sb is quoted per (mJy/beam)
+│   ├── @beam_pixel_ratio = 3
+│   ├── @delta_r = 0.3
+│   ├── @ray_depth_min = -200
+│   ├── @ray_depth_max = 200
+│   ├── @alpha_inj = 2.2
+│   └── @plane = "xz"
+├── grid                                       # one per plane, shared by all outputs/angles/redshifts
+│   └── xz
+│       ├── grid_mx (nx,) float64
+│       ├── grid_my (ny,) float64
+│       ├── grid_x (nx+1,) float64
+│       └── grid_y (ny+1,) float64
+└── 50                                         # PLUTO grid output (timestep)
+    └── [0, 0, 0]                              # angle set, stored as a string
+        ├── @freqs = [0.15, 1.4]               # GHz, order matches the sb freq axis
+        ├── @redshifts = [0.03, 0.05, 0.1]     # order matches the sb redshift axis
+        ├── rot_mat (3, 3) float64
+        └── sb (nx, ny, n_freqs, n_redshifts) float32   # unconvolved, mJy per target beam, gzip, chunked per 2D image
 ```
 # Python scripts for analysis (`plutonlib/scripts`)
 * **`compression_script.py`**
