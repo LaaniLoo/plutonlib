@@ -1,5 +1,3 @@
-
-
 import plutonlib.read_write as prw
 # import plutonlib.simulations as ps
 import plutonlib.analysis as pa
@@ -156,7 +154,28 @@ def is_single_sided_path(end1,end2,path_data):
         return (True,short_side)
     else:
         return (False,short_side)
-    
+
+def trace_path_with_waypoint(cost,end,wp_mask,wp_weight,path_data):
+    """Trace a path using `route_through_array`, a specific waypoint can be added so that
+    the path must pass through points in the `wp_mask` where the end waypoint is weighed by `wp_weight`.
+    From the waypoint the remaining path is traced to a given endpoint
+    """
+
+    pixel_z,pixel_x = path_data["pxl_coords"]
+    inj_z, inj_x = path_data["inj_pxl"]
+
+    if wp_mask.any():
+        way_idx = np.where(wp_mask,wp_weight,-np.inf).argmax()
+        waypoint = (pixel_z[way_idx],pixel_x[way_idx])
+        start_to_wp, _ = route_through_array(cost, (inj_z, inj_x), waypoint, fully_connected=True, geometric=True)
+        wp_to_end,_ = route_through_array(cost, waypoint, end, fully_connected=True, geometric=True)
+        path = np.array(start_to_wp + wp_to_end[1:])
+    else:
+        path, _ = route_through_array(cost, (inj_z, inj_x), end, fully_connected=True, geometric=True)
+        path = np.array(path)
+
+    return path
+
 def path_build_with_endpoints(path_data,path_params):
     """
     Build a lowest cost path for each jet, starting dists[short_side] / dists[long_side]rom the injection region using route_through_array. 
@@ -177,19 +196,26 @@ def path_build_with_endpoints(path_data,path_params):
 
     pixel_z,pixel_x = path_data["pxl_coords"]
     inj_z,inj_x = path_data["inj_pxl"]
+    dz, dx = pixel_z - inj_z, pixel_x - inj_x
+
     score = path_data["score"]
     bright = path_data["bright"]
     dist_inj = path_data["dist_inj"]
 
     #---First path---#
     end1 = (pixel_z[score.argmax()], pixel_x[score.argmax()]) #furthest pixel from the injection region
-    path1, total_cost = route_through_array(
-        path_data["path_cost"], start=(inj_z, inj_x), end=end1,
-        fully_connected=True, geometric=True)
-    path1 = np.array(path1)
+    v1 = np.array(end1) - np.array([inj_z, inj_x])
+    same_side = (dz*v1[0] + dx*v1[1]) > 0 #vectors point in the same dir
+    before_end1 = np.hypot(dz, dx) < np.hypot(*v1) #points before end 1
+    path1 = trace_path_with_waypoint(
+        cost=path_data["path_cost"],
+        end=end1,
+        wp_mask=(same_side & before_end1),
+        wp_weight=bright,
+        path_data=path_data
+    )
 
     #---Separate path1 from path2 by using an angle cut---#
-    dz, dx = pixel_z - inj_z, pixel_x - inj_x
     v = np.array(end1) - np.array([inj_z, inj_x])          # chord injection -> end1
     cos_angle = (dz * v[0] + dx * v[1]) / (np.hypot(dz, dx) * np.hypot(*v) + 1e-9)
     separate = cos_angle < np.cos(np.radians(path_params.angle_cut))   # at least angle_cut away from end1
@@ -215,25 +241,13 @@ def path_build_with_endpoints(path_data,path_params):
 
     cost2 = np.where((d_to_path1 < (path_params.block_width/cell)) & ~near_inj, np.inf, path_data["path_cost"])
     cell_ok = d_to_path1[pixel_z, pixel_x] > path_params.block_width / cell   # not inside the blocked corridor
-    way_ok = separate & cell_ok
-
-    #---Second path has to pass though a bright region first---#
-    #inj -> bright_region, bright_region -> end2
-    if way_ok.any():
-        w = np.where(way_ok, bright, -np.inf).argmax()
-        way = (pixel_z[w], pixel_x[w])
-        leg1, _ = route_through_array(cost2, (inj_z, inj_x), way, fully_connected=True, geometric=True)
-        leg2, _ = route_through_array(cost2, way, end2, fully_connected=True, geometric=True)
-        path2 = np.array(leg1 + leg2[1:])           # drop the duplicated waypoint
-    else:
-        path2, _ = route_through_array(cost2, (inj_z, inj_x), end2, fully_connected=True, geometric=True)
-        path2 = np.array(path2)
-
-    single_sided, short_side = is_single_sided_path(end1,end2,path_data)
-    if single_sided and short_side == 0:
-        path1 = path1[:1]
-    elif single_sided and short_side == 1:
-        path2 = path2[:1]
+    path2 = trace_path_with_waypoint(
+        cost=cost2,
+        end=end2,
+        wp_mask=(separate & cell_ok),
+        wp_weight=bright,
+        path_data=path_data
+    )
 
     path_data["path1"] = path1
     path_data["path2"] = path2
@@ -255,7 +269,7 @@ def interpolate_path(path,max_resolution,smoothing):
     splines = np.column_stack(splines) #resampled splines with higher resolution
     return splines
 
-#---Jet splines functions---#
+# ---Jet splines functions---#
 def get_jet_splines_sb(sdata,obs_props,grid_output,freq=None,path_params=None):
     """
     Generates splines along the AGN jet and lobe by path tracing a cost-weighted SB image 
@@ -287,6 +301,8 @@ def get_jet_splines_sb(sdata,obs_props,grid_output,freq=None,path_params=None):
     else:
         chk = min(chk, len(path2) - 1)
         path1_is_top = my[path1[chk, 0]] > my[path2[chk, 0]]
+
+    # print("Path1 = top") if path1_is_top else print("Path1 = bottom") #NOTE DEBUG path sides
     top, bot = (path1, path2) if path1_is_top else (path2, path1)
 
     top = np.column_stack([mx[top[:, 1]], my[top[:, 0]]]) # x = [:,0], z = [:,1]
