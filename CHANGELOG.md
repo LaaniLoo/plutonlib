@@ -1,4 +1,91 @@
 # Changelog
+## [0.18.0] - 2026-11-27
+#### **splines**
+* ***fix:*** both paths now must pass through a bright waypoint (`splines.py`)
+   * added function to trace paths through a waypoint `trace_path_with_waypoint(cost,end,wp_mask,wp_weight,path_data)`
+
+---
+#### **peaks**
+* ***fix:*** fixed max peaks (`peaks.py`)
+   * brightest peak is now chosen starting from the max value peak then moving along jet until the ratio of the brightest point to the subsequent peak is <0.9 then the last passing point is chosen
+
+**`peaks.py`**
+*  Call is now `_get_max_peak_idx(sb,peak_idx,side="top")`
+
+---
+#### **plotting**
+* ***feat:*** fixed colourmap variables, added `cmap` kwarg updated `_set_vlim_contours_sb` (`fancy_plot.py`)
+
+**`fancy_plot.py`**
+* Can now pass in any matplotlib colourmap as a keyword argument to relevant plotters e.g `cmap = "Greys"`
+* Simulated telescope noise (using new `ObsProperties` setup):
+	* `pdata.vmin` is now set using the detection limit of the telescope, being `noise_rms*noise_sigma_cuit`
+	* Contours are set using `obs_properties.contour_levels()` with the first contour set at `base_sigma = 3*noise_rms` and levels increasing with factors `factor`
+
+---
+#### **observing properties**
+* ***feat:*** moved most of PRAiSE setup functions to here, new sbdata methods, telescope noise, resolution based object (`obs_properties.py`)
+
+**`obs_properties.py`**
+* New PRAiSE helpers/functions:
+	* `fwhm_to_sigma`, `arcsec_to_kpc`, `create_obs_grid`
+	* `convolve_sb()`: convolves an input sb array to a target resolution using `scipy.ndimage.gaussian_filter`
+	* `add_beam_noise()`: adds beam noise to the sb array using telescope noise level `obs_props.noise_rms` where noise is generated from `numpy.random.standard_normal`
+	* `obs_angles`: generates the angle sets for the PRAiSE calculation using a `step_size`,`max_angle`, `condition` (lambda function for angle conditions, e.g. `lambda x,y,z: x!=y`), `random_samples` and `seed`
+* `ObsProperties` reworked around a target telescope resolution instead of a fixed pixel size
+   * `pixel_size` (arcsec) and `beam_fwhm` replaced by `target_resolution` (beam FWHM, default 6") and `beam_pixel_ratio` (default 3). The pixel size is now derived: `pixel_size_kpc` is the smallest beam across `redshifts` divided by `beam_pixel_ratio`, so it is fixed in kpc rather than arcsec
+   * `redshift` (float) is now `redshifts` (list), so one `sbdata.h5` holds several redshifts on a shared grid. `redshift` remains as a property returning `min(redshifts)`
+   * New `convolve` flag (default `True`). When `True`, the saved unconvolved SB is convolved to `target_resolution` on load and rescaled to mJy/beam by `(target/saved)²`. When `False`, the raw saved array is returned at the saved resolution. The target beam cannot be finer than the saved beam
+   * Telescope noise (`noise_rms`, `noise_sigma_cut`) is only applied when `convolve=True`, since it is smoothed on the beam scale
+   * `arcsec2kpc` property replaced by the `arcsec_to_kpc(z)` function, and the `beam_kpc` property by the `beam_kpc(redshift)` method. `grid_spacing` is removed, as `create_obs_grid` uses `pixel_size_kpc`
+
+---
+#### **Surface brightness data**
+* ***feat:*** PRAiSE calculations now done with multiple redshifts, overhauled saving of sbdata (`surface_brightness.py`)
+* ***feat:*** overhauled loading of surface brightness data (`read_write.py`)
+* ***feat:*** updated `load_sb_data` method (`simulations.py`)
+
+**`surface_brightness.py`**
+* Removed `setup_obs_properties_praise`, functionality is replaced with helpers and dataclass in `obs_properties.py`
+* `calc_surface_brightness_praise`:
+	* Now calculates surface brightness for a list of redshifts given by `ObsProperties`, `particle_emissivities` requires the frequency and redshift columns to be merged `emis.reshape(n_p, n_f * n_z)`
+* `save_sb_hdf5`:
+	* Since convolution, telescope noise have to be done in post, only the full unconvolved `sb` array is stored at a fixed pixel resolution set by `ObsProperties.target_resolution`
+		* pixel size is given by `ObsProperties.pixel_size_kpc`, set as `target_resolution` at `min(redshifts)`
+	* This means the data can be re-convolved to any larger beam size after saving data
+	* `sb` array has shape `(n_gridx,n_gridy,n_freqs,n_redshifts)`
+	* HDF5 data is now chunked and compressed using `gzip`, each chunk corresponds to a full grid at a given freq and redshift
+
+**`read_write.py`**
+* `load_sb_hdf5`:
+   * Loads the unconvolved `sb` from `sbdata.h5` and does all post-processing at load time: convolution, mJy/beam rescaling, telescope noise, `log_sb` and `alpha`.
+   * Raises an error if the requested `target_resolution` is finer than the saved beam
+   * Convolution is controlled by `ObsProperties.convolve`:
+      * `True`: `convolve_sb` smooths to `target_resolution` with a Gaussian whose width is set in pixels by the saved pixel size, and rescales by `(target/saved)²`
+      * `False`: returns the raw saved array at the saved resolution
+   * Telescope noise (only when `convolve=True` and `noise_rms` is set):
+      * `add_beam_noise` adds beam-smoothed Gaussian noise at `noise_rms` (mJy/beam)
+      * defined a detection limit based on noise and cut level, `detection_lim = noise_sigma_cut * noise_rms`
+   * Returns `sbdata[sdata][output][tuple(angle)]`, with entries `sb`, `log_sb`, `alpha`, `rms`, `detection_lim` and `obs_properties` (grid arrays, `omega_beam`, `delta_r`, ray depths, `rot_mat`, `redshift`, `pixel_size_kpc`), plus a `metadata` entry (angles, freqs, redshift)
+
+**`simulations.py`**
+* `load_sb_data` now follows the new convention for `sbdata.h5`, now has `redshift=None` arg where `None` defaults to `ObsProperties.redshift` (`min(ObsProperties.redshifts)`)
+* Still returns only a single freq/redshift entry for `log_sb` compared to the full dict (keyed by freq) returned by `read_write.load_sb_hdf5`
+
+---
+#### **PRAiSE scripts**
+* ***feat:*** Updated praise script to new resolution based convention (`praise_hdf5.py`)
+* ***feat:*** PRAiSE script yaml now has a target resolution and list of redshifts (`praise_setup.yml`)
+
+**`praise_hdf5.py`**
+* Angles are now generated using `obs_props.obs_angles()`
+* redshifts are now read as a list from yaml
+
+**`praise_setup.yml`**
+* Now need to define a target resolution and list of redshifts for a given config e.g. `target_resolution = 1`and `redshifts = [0.04,0.05,0.1`
+
+---
+
 ## [0.17.2] - 2026-11-16
 #### **morphology**
 * ***fix:*** renamed some functions, moved peak finding to `peaks.py` (`morphology.py`)
