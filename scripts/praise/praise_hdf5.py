@@ -11,12 +11,13 @@ import plutonlib.simulations as ps
 # import plutonlib.analysis as pa
 import plutonlib.surface_brightness as pl_sb
 from plutonlib.pbs_job import init_script_dirs,create_run_script, submit_run_script,pbs_parser
-from plutonlib.obs_properties import ObsProperties
+from plutonlib.obs_properties import ObsProperties,obs_angles
 
 import yaml
 
 import itertools
 import numpy as np 
+import astropy.units as u
 
 import argparse
 # import sys
@@ -27,10 +28,9 @@ print("Import complete")
 def_yml_path = "/home/laani/plutonlib/scripts/praise/praise_setup.yml"
 plane = 'xz'
 
-def dry_run(sdata,grid_output,angle,freqs,redshift):
-    print("Executing a dry run to gauge memory usage...\n")
-    obs_props = ObsProperties(freqs=freqs,angle=angle,redshift=redshift)
-    task = pl_sb._compute_sb_task(sdata=sdata,obs_props=obs_props,grid_output=grid_output,)
+def dry_run(sdata, grid_output, angle, obs_props):
+    print(f"Executing a dry run to gauge memory usage: len(freqs) = {len(obs_props.freqs)}, len(redshifts) = {len(obs_props.redshifts)}""\n")
+    task = pl_sb._compute_sb_task(sdata=sdata, obs_props=obs_props.replace(angle=angle), grid_output=grid_output)
     print("Dry run complete!\n")
     return task["peak_gb"]
 
@@ -59,9 +59,11 @@ def run_sb_calc(args):
             if nlfreqs is None:
                 raise ValueError("`log_space` is True but the yaml config is missing `nfreqs`.")
         
-        angles = config["angles"]
+        angles = config["angles"] #TODO replace these with get()
         outputs = sim_params["outputs"]
-        redshift = sim_params["redshift"]
+        redshifts = config["redshifts"]
+        redshifts = [redshifts] if np.isscalar(redshifts) else list(redshifts)
+        target_resolution = config.get("target_resolution",3) #NOTE default to a 3 arcsec beam otherwise
 
         if isinstance(freqs,list) and log_space:
             if len(freqs) > 2:
@@ -72,18 +74,24 @@ def run_sb_calc(args):
 
         if isinstance(angles, str): #angles = all config
             if angles == "all":
-                angles = [list(combo) for combo in itertools.product(list(range(0, 100, 10)), repeat=3)]
+                angles = obs_angles(step_size=10,max_angle=90)
+            elif angles == "all_unequal":
+                angles = obs_angles(step_size=10,max_angle=90,condition=lambda x,y,z:x!=y)
+                # angles = obs_angles(step_size=10,max_angle=90,condition=lambda x,y,z:x!=y,rand_samples=9)[0] #NOTE this is the 0th random sample of 9 using seed = 0 ->100 angles
             else:
-                raise ValueError(f"'angles' string value '{angles}' not recognized, only 'all' is supported.")
+                raise ValueError(f"'angles' string value '{angles}' not recognized, only 'all' or 'all_unequal' is supported.")
         elif not isinstance(angles, list):
             raise TypeError(f"'angles' is type = {type(angles)}, either use list input or 'all' for a generated list.")
 
-        if args.no_dry_run: #do a dry run to see the memory usage, else use 30gb per worker
-            req_mem = 30 
-        else:
-            req_mem = dry_run(sdata,outputs[-1],angles[0],freqs,redshift)
+        obs_props = ObsProperties(
+            freqs=freqs,
+            redshifts=redshifts,
+            target_resolution=target_resolution
+        )
 
-        obs_props = ObsProperties(freqs=freqs,redshift=redshift) #angle=angle
+        #do a dry run to see the memory usage, else use 30gb per worker
+        req_mem = 30 if args.no_dry_run else dry_run(sdata, outputs[-1], angles[0], obs_props)
+
         pl_sb.save_sb_hdf5(
             sdata=sdata,
             obs_props=obs_props,
@@ -109,12 +117,11 @@ def main():
         yml_cluster = output_dir / Path(args.yml).name #use yml file in output dir
 
         py_cmd = f'python3 -u "{script_cluster}" --yml "{yml_cluster}" --memory {args.memory}'
+
         if args.no_dry_run:
             py_cmd += " --no_dry_run"
         cmd = f'{py_cmd} && rm -rf "{output_dir}"'
 
-        if args.no_dry_run:
-            cmd += " --no_dry_run"
         script_info = create_run_script(
             cmd=cmd,
             job_name=args.job_name,
