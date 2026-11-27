@@ -1,10 +1,12 @@
 import plutonlib.config as pc
 import plutonlib.units as pl_units
 import plutonlib.utils as pu
+from plutonlib.obs_properties import arcsec_to_kpc, fwhm_to_sigma, convolve_sb,add_beam_noise,add_source_background
 
 coord_systems = pc.coord_systems
 
 from concurrent.futures import ThreadPoolExecutor, as_completed,ProcessPoolExecutor
+# from astropy.convolution import convolve, Gaussian2DKernel  # Astropy convolutions
 from dataclasses import dataclass, field
 from typing import Dict, Any, List,Optional
 from collections import defaultdict 
@@ -12,6 +14,7 @@ import h5py as h5py
 import hdf5plugin
 
 import numpy as np
+import astropy.units as u 
 
 import time
 import glob
@@ -132,11 +135,12 @@ class HDF5Metadata:
 @dataclass
 class SBMetadata:
     wdir: str
-    redshift: float
     file_path: Path = field(init=False)
     avail_outputs: list[int] = field(init=False)
     angles_all: dict[int, list[list[int]]] = field(init=False)
-    freqs: list[float] = field(init=False)
+    freqs: np.ndarray = field(init=False)        # GHz, union over all saved entries
+    redshifts: np.ndarray = field(init=False)    # union over all saved entries
+    attrs: dict = field(init=False)              # file-level metadata (pixel size, beam, plane, ...)
 
     def __post_init__(self):
         self.file_path = Path(self.wdir).expanduser() / "sbdata.h5"
@@ -146,14 +150,22 @@ class SBMetadata:
 
         h5_kwargs = dict(rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=2_000_003, rdcc_w0=0.75)
         with h5py.File(self.file_path, "r", **h5_kwargs) as data_file:
-            run_data = data_file[str(self.redshift)]
-            run_data_attrs = dict(run_data.attrs.items()) #should be freqs and redshift
-            self.avail_outputs = [int(k) for k in run_data.keys() if k.isdigit()]
+            self.avail_outputs = sorted(int(k) for k in data_file.keys() if k.isdigit())
             self.angles_all = {
-                o: [[int(x) for x in k.strip("[]").split(",")] for k in run_data[str(o)].keys()]
+                o: [[int(x) for x in k.strip("[]").split(",")] for k in data_file[str(o)].keys()]
                 for o in self.avail_outputs
             }
-            self.freqs = run_data_attrs['freqs']
+
+            freqs, zs = [], []
+            for o in self.avail_outputs:
+                for entry in data_file[str(o)].values():
+                    if "sb" in entry:                       # skip entries that were created but never completed
+                        freqs.append(np.atleast_1d(entry.attrs["freqs"]))
+                        zs.append(np.atleast_1d(entry.attrs["redshifts"]))
+            self.freqs = np.unique(np.concatenate(freqs)) if freqs else np.array([])
+            self.redshifts = np.unique(np.concatenate(zs)) if zs else np.array([])
+
+            self.attrs = dict(data_file["metadata"].attrs) if "metadata" in data_file else {}
 
 def get_file_outputs(wdir):
     """
@@ -747,99 +759,137 @@ def load_particles_hdf5(wdir,part_outputs = None,tr_cut = None,var_choice = None
     return particle_dict
 
 #---Surface brightness----#
-def load_sb_hdf5(sdata,obs_props,grid_outputs,angles,all_freqs=False):
-    """Loads surface brightness data from hdf5, can save this data to simulation run dir using
-    `plutonlib.surface_brightness.save_sb_hdf5`
+def _find_idx(saved, value, name):
+    """Index of `value` in the saved axis, matched with isclose"""
+    hits = np.flatnonzero(np.isclose(saved, value))
+    if hits.size == 0:
+        raise ValueError(f"{name} {value} not found, available: {list(saved)}")
+    return int(hits[0])
+
+def load_sb_hdf5(sdata,obs_props,grid_outputs,angles,redshift=None,all_freqs=False):
+    """Loads unconvolved surface brightness from sbdata.h5, convolves to obs_props.target_resolution
+    at one redshift, can save this data to simulation run dir using
+    `plutonlib.surface_brightness.save_sb_hdf5`. Not that beam convolution is set using ObsProperties.convolve (bool)
 
     Args:
         sdata (SimulationData): SimulationData object: stored simulation data, wdir etc
         obs_props (ObsProperties): ObsProperties object: stores redsfhit,freqs etc
         grid_outputs (list): list of PLUTO grid outputs to load data for
         angles (nested list [[]]): nested list of 3D angles to load data for e.g. [[0,0,0],[0,0,90]]
-
+        redshift (float, optional): which saved redshift to load, defaults to obs_props.redshift
+        all_freqs (bool): use every freq saved in the file rather than obs_props.freqs
     Returns:
         sbdata: dict containing entires for log_sb, alpha etc from sbdata.h5, keyed as: sbdata[sdata][output][tuple(angle)]
     """
     file_path = os.path.join(sdata.wdir, f"sbdata.h5")
-
     if not os.path.isfile(file_path):
         raise FileNotFoundError(f"SB data file '{file_path}' does not exist")
+
+    z = obs_props.redshift if redshift is None else redshift
+    target_fwhm = obs_props.target_resolution.to(u.arcsec).value
 
     # print(f"Found {file_path}")
     with h5py.File(file_path, "r") as data_file:
         if data_file.attrs["run_name"] != sdata.run_name: 
             raise ValueError(f"File {file_path} does not have matching run_name attr, \n{dict(data_file.attrs)}")
 
-        if str(obs_props.redshift) not in data_file:
-            raise ValueError(f"Redshift {obs_props.redshift} not found in {file_path}, available: {list(data_file.keys())}")
+        meta = data_file["metadata"]
+        saved_fwhm = float(meta.attrs["target_resolution_arcsec"])
+        saved_pix = float(meta.attrs["pixel_size_kpc"])
+        if target_fwhm < saved_fwhm and not np.isclose(target_fwhm, saved_fwhm):
+            raise ValueError(f"Requested beam {target_fwhm}\" is finer than the saved {saved_fwhm}\"")
 
-        run_data = data_file[str(obs_props.redshift)]
-        avail_outputs = [int(k) for k in list(run_data.keys()) if k.isdigit()]
-        angles_all = { #dict[output] of all angles at output
-            o: [[int(x) for x in k.strip("[]").split(",")] for k in run_data[str(o)].keys()]
+        grid = data_file["grid"][obs_props.plane]
+        grid_data = {k: grid[k][()] for k in ("grid_x", "grid_y", "grid_mx", "grid_my")}
+
+        avail_outputs = [int(k) for k in data_file.keys() if k.isdigit()]
+        angles_all = {
+            o: [[int(x) for x in k.strip("[]").split(",")] for k in data_file[str(o)].keys()]
             for o in avail_outputs
         }
-        file_freqs = list(run_data.attrs["freqs"])
-        freqs = file_freqs if all_freqs else obs_props.freqs.value
-        missing_freqs = [f for f in freqs if f not in file_freqs]
-        if missing_freqs:
-            raise ValueError(f"Requested freqs {missing_freqs} not found for redshift {obs_props.redshift}. Available: {file_freqs}")
 
-        global_meta = run_data["metadata"]
-        delta_r         = global_meta.attrs["delta_r"]
-        ray_depth_min   = global_meta.attrs["ray_depth_min"]
-        ray_depth_max   = global_meta.attrs["ray_depth_max"]
-        omega_beam      = global_meta.attrs["omega_beam"]
-        gaussian_kernel = global_meta["gaussian_kernel"][()]
-
-        grid = run_data["grid"][obs_props.plane]
-        grid_x, grid_y  = grid["grid_x"][()], grid["grid_y"][()]
-        grid_mx, grid_my = grid["grid_mx"][()], grid["grid_my"][()]
-
+        used_freqs = None
         sb_data = {}
         for output in grid_outputs:
-            if str(output) not in run_data:
-                raise ValueError(f"Output {output} not found for redshift {obs_props.redshift} in {file_path}\n Available outputs: {avail_outputs}")
+            if str(output) not in data_file:
+                raise ValueError(f"Output {output} not found in {file_path}\n Available outputs: {avail_outputs}")
 
             sb_data.setdefault(output, {})
             for angle_set in angles:
-                if str(angle_set) not in run_data[str(output)]:
+                key = str(list(angle_set))
+                if key not in data_file[str(output)]:
                     raise ValueError(f"Angles {angle_set} not found for output {output}")
 
-                sb_entry = run_data[str(output)][str(angle_set)]
-                entry_freqs = list(sb_entry.attrs.get("freqs", file_freqs))
-                freq_indices = [entry_freqs.index(f) for f in freqs]
+                entry = data_file[str(output)][key]
+                entry_freqs = np.asarray(entry.attrs["freqs"], dtype=float)
+                entry_z = np.asarray(entry.attrs["redshifts"], dtype=float)
+
+                freqs = entry_freqs if all_freqs else obs_props.freqs.to(u.GHz).value
+                freq_idx = [_find_idx(entry_freqs, f, "freq") for f in freqs]
+                kz = _find_idx(entry_z, z, "redshift")
+                used_freqs = freqs if used_freqs is None else used_freqs
+
+                raw = entry["sb"][:, :, :, kz:kz + 1]          # (nx, ny, n_f, 1), reads one redshift only
+                detection_lim = None #telescope detection limit set some level above the noise
+                if obs_props.convolve:
+                    sb_z = convolve_sb(
+                        sb=raw,
+                        obs_props=obs_props,
+                        saved_fwhm=saved_fwhm,
+                        saved_pix_kpc=saved_pix
+                    )[:, :, :, 0]  # (nx, ny, n_f)
+                else:
+                    sb_z = raw[:, :, :, 0].astype(float)
+
+                if obs_props.convolve and obs_props.noise_rms is not None: #adding signal noise
+                    sb_z = add_beam_noise(
+                        sb=sb_z,
+                        obs_props=obs_props,
+                        redshift=z,
+                        pixel_kpc=saved_pix
+                    )
+
+                    print(f"adding noise to signal with rms = {obs_props.noise_rms} mJy/beam")
+                    detection_lim = obs_props.noise_sigma_cut * obs_props.noise_rms     # scalar, mJy/beam
+                    sb_z = np.where(sb_z > detection_lim, sb_z, np.nan)
+                    
+                #compute log sb and spectral index, ignore errors 
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    log_sb_vals = {f: np.log10(sb_z[:, :, i]).T for f, i in zip(freqs, freq_idx)}   # (ny, nx)
+                    if len(freqs) == 1:
+                        log_sb_vals = log_sb_vals[freqs[0]]
+                    alpha = None
+                    n_pairs = len(entry_freqs) // 2
+
+                    if len(freqs) % 2 != 0:
+                        print(f"Note: {len(freqs)} freqs given, freqs[{len(freqs)-1}]={freqs[-1]} GHz has no pair, skipping alpha for it")
+
+                    if n_pairs > 0:
+                        alpha = {}
+                        for p in range(n_pairs):
+                            f_a, f_b = float(entry_freqs[2 * p]), float(entry_freqs[2 * p + 1])
+                            alpha[(f_a, f_b)] = (
+                                (np.log10(sb_z[:, :, 2 * p]).T - np.log10(sb_z[:, :, 2 * p + 1]).T)
+                                / (np.log10(f_a) - np.log10(f_b))
+                            )
 
                 obs_properties = {
-                    "grid_x": grid_x, "grid_y": grid_y, "grid_mx": grid_mx, "grid_my": grid_my,
-                    "delta_r": delta_r, "omega_beam": omega_beam,
-                    "ray_depth_min": ray_depth_min, "ray_depth_max": ray_depth_max,
-                    "rot_mat": sb_entry["rot_mat"][()],
-                    "gaussian_kernel": gaussian_kernel,
+                    **grid_data,
+                    "delta_r": meta.attrs["delta_r"], "omega_beam": obs_props.omega_beam.to(u.arcsec**2).value,
+                    "ray_depth_min": meta.attrs["ray_depth_min"], "ray_depth_max": meta.attrs["ray_depth_max"],
+                    "rot_mat": entry["rot_mat"][()],
+                    # "gaussian_kernel": kernel_arr,
+                    "redshift": z, "pixel_size_kpc": saved_pix,
                 }
-
-                log_sb_vals  = {f: sb_entry["log_sb"][idx]         for f, idx in zip(freqs, freq_indices)}
-                contour_vals = {f: sb_entry["contour_levels"][idx] for f, idx in zip(freqs, freq_indices)}
-                if len(freqs) == 1:
-                    log_sb_vals, contour_vals = log_sb_vals[freqs[0]], contour_vals[freqs[0]]
-
-                alpha = None
-                if "alpha" in sb_entry:
-                    alpha_ds = sb_entry["alpha"]
-                    freqs_grouped = [(float(a), float(b)) for a, b in zip(*[iter(entry_freqs)] * 2)]
-                    if len(freqs_grouped) != alpha_ds.shape[0]:
-                        raise ValueError(
-                            f"alpha has {alpha_ds.shape[0]} slices but entry freqs {entry_freqs} "
-                            f"give {len(freqs_grouped)} pairs (output {output}, angles {angle_set})"
-                        )
-                    alpha = {pair: alpha_ds[i] for i, pair in enumerate(freqs_grouped)}
 
                 sb_data[output][tuple(angle_set)] = {
-                    "sb":             sb_entry["sb"][()],
+                    "sb": sb_z,
                     "obs_properties": obs_properties,
-                    "log_sb":         log_sb_vals,
-                    "contour_levels": contour_vals,
-                    "alpha":          alpha,   # {(f_lo, f_hi): (ny, nx) array} or None
+                    "log_sb": log_sb_vals,
+                    "detection_lim": detection_lim,
+                    "rms": obs_props.noise_rms,
+                    "alpha": alpha,   # {(f_first, f_second): (ny, nx) array} or None
                 }
 
-    return {"metadata": {"angles": angles,"angles_all":angles_all, "freqs": freqs}, **{sdata: sb_data}}
+    return {"metadata": {"angles": angles, "angles_all": angles_all, "freqs": used_freqs, "redshift": z},
+            **{sdata: sb_data}}
