@@ -283,28 +283,39 @@ class SimulationData(SimulationSetup):
 
         return data
 
-    def load_sb_data(self,obs_props,grid_output,freq=None):
+    def load_sb_data(self,obs_props,grid_output,freq=None,redshift=None):
         """Loads surface brightness data for single set of angles from ObsProperties obj, see surface_brightness.py"""
         freq = obs_props.freqs[0].value if freq is None else freq
-        
+        z = obs_props.redshift if redshift is None else redshift
+
         data = prw.load_sb_hdf5(
             sdata=self,
             obs_props=obs_props,
             grid_outputs=[grid_output],
             angles=[obs_props.angle],
+            redshift = z,
             all_freqs=True
             )
 
-        file_freqs = data['metadata']['freqs']
-        if freq not in file_freqs:
-            raise ValueError(f"Requested freq {freq} not found for redshift {obs_props.redshift}. Available: {file_freqs}")
+        file_freqs = np.asarray(data['metadata']['freqs'],dtype=float)
+        hit = np.flatnonzero(np.isclose(file_freqs, freq))
+        if hit.size == 0:
+            raise ValueError(f"Requested freq {freq} not found at redshift {z}. Available: {list(file_freqs)}")
+        f_key = file_freqs[hit[0]]
 
         entry = data[self][grid_output][tuple(obs_props.angle)]
         obs = entry["obs_properties"]
+
+        log_sb = entry["log_sb"]
+        if isinstance(log_sb, dict):          # dict when >1 freq, bare array when only 1
+            log_sb = log_sb[f_key]
+
         sb_data = {
             "freqs": data['metadata']['freqs'],
-            "sb": entry["sb"], #full array with freq idxes
-            "log_sb": entry["log_sb"][freq], #single array keyed by freq
+            "sb": entry["sb"], #full array with freq and z idxes
+            "log_sb": log_sb, #single array keyed by freq
+            "detection_lim": entry["detection_lim"],
+            "rms": entry["rms"],
             "alpha": entry["alpha"], #idx by freq groups e.g (0.15,0.25), (0.25,0.14)
             "grid_mx": obs["grid_mx"],
             "grid_x": obs["grid_x"],
